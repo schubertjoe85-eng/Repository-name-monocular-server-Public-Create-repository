@@ -612,6 +612,68 @@ app.post("/api/checkout-success", async (req, res) => {
   }
 });
 
+// ── Monocular in the browser: A$2.50 a month (a Stripe subscription) ─────────────
+// The web app at monocular-opal.vercel.app/app asks here whether its visitor has a weekly subscription. Nothing is
+// stored: Stripe is the record. A signed pass (HMAC, keyed from the Stripe secret) lets the page remember the
+// subscriber between visits; it's checked against Stripe each time and runs out two days after the paid month.
+const WEB_KEY = crypto.createHash("sha256").update("monocular-web:" + (process.env.STRIPE_SECRET_KEY || "")).digest();
+const webPass = o => { const b = Buffer.from(JSON.stringify(o)).toString("base64url"); return b + "." + crypto.createHmac("sha256", WEB_KEY).update(b).digest("base64url"); };
+function readWebPass(t) {
+  const [b, sig] = String(t || "").split(".");
+  if (!b || !sig) return null;
+  const want = crypto.createHmac("sha256", WEB_KEY).update(b).digest();
+  const got = Buffer.from(sig, "base64url");
+  if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) return null;
+  try { return JSON.parse(Buffer.from(b, "base64url").toString()); } catch { return null; }
+}
+const isWebSub = s => (s.status === "active" || s.status === "trialing") && s.items.data.some(i => i.price && i.price.recurring && i.price.recurring.interval === "month" && i.price.unit_amount === 250 && i.price.currency === "aud");
+async function webSubFor(customerId) {
+  const subs = await stripe.subscriptions.list({ customer: customerId, status: "all", limit: 20 });
+  return subs.data.find(isWebSub) || null;
+}
+async function webGrant(res, customerId, email) {
+  const sub = await webSubFor(customerId);
+  if (!sub) return res.json({ ok: true, active: false });
+  const end = sub.current_period_end || (sub.items.data[0] && sub.items.data[0].current_period_end) || Math.floor(Date.now() / 1000) + 7 * 86400;
+  const until = end * 1000 + 2 * 86400000;
+  res.json({ ok: true, active: true, email, until, cancelAtPeriodEnd: !!sub.cancel_at_period_end, pass: webPass({ c: customerId, e: email, u: until }) });
+}
+// after the Stripe payment link: its success page comes back with ?session_id=…
+app.post("/api/web/checkout-success", async (req, res) => {
+  try {
+    const session = await stripe.checkout.sessions.retrieve(String(req.body.sessionId || ""));
+    if (session.mode !== "subscription" || session.status !== "complete" || !session.customer) return res.status(400).json({ ok: false, error: "That checkout isn't a finished Monocular subscription." });
+    await webGrant(res, session.customer, session.customer_details?.email || session.customer_email || null);
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+// each visit: is the remembered pass still paid for?
+app.post("/api/web/access", async (req, res) => {
+  try {
+    const p = readWebPass(req.body.pass);
+    if (!p || !p.c) return res.status(401).json({ ok: false, error: "Sign in again." });
+    await webGrant(res, p.c, p.e);
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+// another browser or device: the email the subscription was paid with
+app.post("/api/web/restore", async (req, res) => {
+  try {
+    const email = String(req.body.email || "").trim().toLowerCase();
+    if (!/^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(email)) return res.status(400).json({ ok: false, error: "Type the email you subscribed with." });
+    const cs = await stripe.customers.list({ email, limit: 10 });
+    for (const c of cs.data) if (await webSubFor(c.id)) return webGrant(res, c.id, email);
+    res.json({ ok: true, active: false });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+// manage or cancel: Stripe's own billing page for this customer
+app.post("/api/web/portal", async (req, res) => {
+  try {
+    const p = readWebPass(req.body.pass);
+    if (!p || !p.c) return res.status(401).json({ ok: false, error: "Sign in again." });
+    const s = await stripe.billingPortal.sessions.create({ customer: p.c, return_url: "https://monocular-opal.vercel.app/app/" });
+    res.json({ ok: true, url: s.url });
+  } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
+});
+
 app.get("/api/credits/:email", async (req, res) => {
   try {
     const email = decodeURIComponent(req.params.email);
