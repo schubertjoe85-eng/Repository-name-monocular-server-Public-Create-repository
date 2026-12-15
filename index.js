@@ -613,7 +613,7 @@ app.post("/api/checkout-success", async (req, res) => {
 });
 
 // ── Monocular in the browser: A$2.50 a month (a Stripe subscription) ─────────────
-// The web app at monocular-opal.vercel.app/app asks here whether its visitor has a weekly subscription. Nothing is
+// The web app at www.monocular1.com/app asks here whether its visitor has a monthly subscription. Nothing is
 // stored: Stripe is the record. A signed pass (HMAC, keyed from the Stripe secret) lets the page remember the
 // subscriber between visits; it's checked against Stripe each time and runs out two days after the paid month.
 const WEB_KEY = crypto.createHash("sha256").update("monocular-web:" + (process.env.STRIPE_SECRET_KEY || "")).digest();
@@ -669,7 +669,7 @@ app.post("/api/web/portal", async (req, res) => {
   try {
     const p = readWebPass(req.body.pass);
     if (!p || !p.c) return res.status(401).json({ ok: false, error: "Sign in again." });
-    const s = await stripe.billingPortal.sessions.create({ customer: p.c, return_url: "https://monocular-opal.vercel.app/app/" });
+    const s = await stripe.billingPortal.sessions.create({ customer: p.c, return_url: "https://www.monocular1.com/app/" });
     res.json({ ok: true, url: s.url });
   } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
