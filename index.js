@@ -674,82 +674,38 @@ app.post("/api/web/portal", async (req, res) => {
   } catch (e) { res.status(500).json({ ok: false, error: e.message }); }
 });
 
-app.get("/api/credits/:email", async (req, res) => {
-  try {
-    const email = decodeURIComponent(req.params.email);
-    const { data, error } = await supabase
-      .from("credits")
-      .select("balance")
-      .eq("email", email)
-      .maybeSingle();
-    if (error) throw error;
-    res.json({ ok: true, balance: data?.balance || 0 });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
+// Retired 24 Dec 2026: anyone could read or spend credits by knowing an email. Current apps use /desktop/balance (token).
+app.get("/api/credits/:email", (req, res) => res.status(410).json({ ok: false, error: "This endpoint was retired. Update Monocular." }));
 
-app.post("/api/use-credit", async (req, res) => {
-  try {
-    const { email } = req.body;
-    if (!email) return res.status(400).json({ ok: false, error: "Missing email." });
-
-    const { data, error } = await supabase
-      .from("credits")
-      .select("balance")
-      .eq("email", email)
-      .maybeSingle();
-    if (error) throw error;
-
-    const balance = data?.balance || 0;
-    if (balance <= 0) {
-      return res.status(402).json({ ok: false, error: "No credits remaining." });
-    }
-
-    const newBalance = balance - 1;
-    await supabase
-      .from("credits")
-      .update({ balance: newBalance, updated_at: new Date().toISOString() })
-      .eq("email", email);
-
-    res.json({ ok: true, balance: newBalance });
-  } catch (error) {
-    res.status(500).json({ ok: false, error: error.message });
-  }
-});
+app.post("/api/use-credit", (req, res) => res.status(410).json({ ok: false, error: "This endpoint was retired. Update Monocular." }));
 
 // ── Render access check (shared) ─────────────────────────────────────────────
 // subscriptionActive is verified here via RevenueCat (using `email`, which for
 // the mobile/web client is actually the RevenueCat app user id) - it must
 // never be taken from the client's own request body, since that would let
 // anyone bypass payment entirely by editing client-side state or the request.
-async function checkRenderAccess(req, email) {
-  const subscriptionActive = email ? await isRevenueCatPro(email) : false;
-  if (subscriptionActive) return { allowed: true, usedFreeRender: false, identity: null };
-
-  const balance = await getCreditBalance(email);
+async function checkRenderAccess(req, _bodyEmail) {
+  // Tightened 24 Dec 2026: who the caller is comes from desktopAuth (an owner-issued token, or a RevenueCat
+  // subscriber verified server-side), never from an email in the request body.
+  const u = req.desktopUser;
+  if (!u) return { allowed: false, usedFreeRender: false, identity: null };
+  if (u.subscriptionActive) return { allowed: true, usedFreeRender: false, identity: null };
+  const balance = await getCreditBalance(u.user_id);
   if (balance > 0) return { allowed: true, usedFreeRender: false, identity: null };
-
-  const identity = getIdentity(req, email);
-  const used = freeRenders[identity] || 0;
-  if (used >= FREE_RENDER_LIMIT) {
-    return { allowed: false, usedFreeRender: false, identity };
-  }
-  freeRenders[identity] = used + 1;
-  return { allowed: true, usedFreeRender: true, identity };
+  return { allowed: false, usedFreeRender: false, identity: "id:" + u.user_id };
 }
 
 // ── Render (async job pattern — use these endpoints) ─────────────────────────
-app.post("/render/start", async (req, res) => {
+app.post("/render/start", desktopAuth, async (req, res) => {
   try {
     const {
       prompt,
       imageBase64,
       mode = "render",
-      email,
       siteLocation,
       siteImageBase64,
     } = req.body || {};
+    const email = req.desktopUser.user_id;   // from desktopAuth, never the body
 
     if (!imageBase64) {
       return res.status(400).json({ ok: false, error: "Upload an image first." });
@@ -1503,7 +1459,7 @@ app.post("/desktop/video/start", desktopAuth, async (req, res) => {
 });
 
 // ── Render (legacy synchronous endpoint) ─────────────────────────────────────
-app.post("/render", async (req, res) => {
+app.post("/render", desktopAuth, async (req, res) => {
   req.setTimeout(180000);
   res.setTimeout(180000);
   try {
@@ -1511,8 +1467,8 @@ app.post("/render", async (req, res) => {
       prompt,
       imageBase64,
       mode = "render",
-      email,
     } = req.body || {};
+    const email = req.desktopUser.user_id;   // from desktopAuth, never the body
 
     if (!imageBase64) {
       return res.status(400).json({ ok: false, error: "Upload an image first." });
@@ -1544,15 +1500,16 @@ app.post("/render", async (req, res) => {
 // ── Video (Runway) — legacy single-image, synchronous-poll pattern ──────────
 // Kept for older client builds. Only ever used images[0] — the new
 // /api/video/multi endpoint below is what actually uses all 3 angles.
-app.post("/api/video", async (req, res) => {
+app.post("/api/video", desktopAuth, async (req, res) => {
   try {
-    const { prompt, imageBase64, images, mode = "render", email } = req.body;
+    const { prompt, imageBase64, images, mode = "render" } = req.body;
+    const email = req.desktopUser.user_id;   // from desktopAuth, never the body
     const imageList = Array.isArray(images) && images.length ? images : imageBase64 ? [imageBase64] : [];
     if (!prompt) return res.status(400).json({ ok: false, error: "Missing prompt." });
     if (!imageList.length) return res.status(400).json({ ok: false, error: "Please upload an image." });
 
     // Verified server-side via RevenueCat, never trusted from the client body.
-    const subscriptionActive = email ? await isRevenueCatPro(email) : false;
+    const subscriptionActive = !!req.desktopUser.subscriptionActive;
     if (!subscriptionActive) {
       const balance = await getCreditBalance(email);
       if (balance <= 0) {
@@ -1790,10 +1747,10 @@ app.post("/api/video/multi", desktopAuth, async (req, res) => {
       prompt,
       images,
       mode = "render",
-      email,
       ratio = "1280:720",
       modelFacts,
     } = req.body || {};
+    const email = req.desktopUser.user_id;   // from desktopAuth, never the body
     const subscriptionActive = !!req.desktopUser.subscriptionActive;
     if (subscriptionActive) await ensureSubscriberAllowance(email);
 
